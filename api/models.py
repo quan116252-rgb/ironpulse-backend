@@ -1,6 +1,8 @@
+
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+
 
 class GymClass(models.Model):
     name = models.CharField(max_length=255)
@@ -8,7 +10,8 @@ class GymClass(models.Model):
     schedule = models.CharField(max_length=255)
 
     def __str__(self):
-        return f"{self.name} - {self.schedule}"
+        return self.name
+
 
 class ClassRegistration(models.Model):
     STATUS_CHOICES = [
@@ -17,18 +20,54 @@ class ClassRegistration(models.Model):
         ('REJECTED', 'Từ chối'),
     ]
 
-    member_name = models.CharField(max_length=255, verbose_name="Tên hội viên")
-    phone = models.CharField(max_length=20, verbose_name="Số điện thoại")
-    class_name = models.CharField(max_length=255, verbose_name="Tên lớp học")
-    trainer = models.CharField(max_length=255, blank=True, null=True, verbose_name="Huấn luyện viên")
-    schedule = models.CharField(max_length=255, blank=True, null=True, verbose_name="Lịch học")
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING', verbose_name="Trạng thái")
-    created_at = models.DateTimeField(auto_now_add=True, verbose_name="Ngày đăng ký")
+    # Liên kết đăng ký lớp với tài khoản người dùng
+    user = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='class_registrations'
+    )
+
+    member_name = models.CharField(
+        max_length=255,
+        verbose_name="Tên hội viên"
+    )
+    phone = models.CharField(
+        max_length=20,
+        verbose_name="Số điện thoại"
+    )
+    class_name = models.CharField(
+        max_length=255,
+        verbose_name="Tên lớp học"
+    )
+    trainer = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        verbose_name="Huấn luyện viên"
+    )
+    schedule = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        verbose_name="Lịch học"
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='PENDING',
+        verbose_name="Trạng thái"
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+        verbose_name="Ngày đăng ký"
+    )
 
     def __str__(self):
-        return f"{self.member_name} - {self.class_name} ({self.get_status_display()})"
+        return f"{self.member_name} - {self.class_name}"
 
-# 1. Bảng quản lý Gói tập (Tên mới: GymPackage)
+
 class GymPackage(models.Model):
     name = models.CharField(max_length=255)
     price = models.DecimalField(max_digits=10, decimal_places=2)
@@ -36,7 +75,8 @@ class GymPackage(models.Model):
     description = models.TextField(blank=True, null=True)
 
     def __str__(self):
-        return f"{self.name} - {self.price} VNĐ"
+        return self.name
+
 
 class Trainer(models.Model):
     name = models.CharField(max_length=255)
@@ -48,7 +88,8 @@ class Trainer(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
-        return f"{self.name} - {self.specialty}"
+        return self.name
+
 
 class CheckInLog(models.Model):
     member_name = models.CharField(max_length=255)
@@ -56,7 +97,8 @@ class CheckInLog(models.Model):
     check_in_time = models.DateTimeField(default=timezone.now)
 
     def __str__(self):
-        return f"{self.member_name} - {self.check_in_time.strftime('%Y-%m-%d %H:%M')}"
+        return f"{self.member_name} - {self.check_in_time}"
+
 
 class ContactMessage(models.Model):
     full_name = models.CharField(max_length=100)
@@ -67,9 +109,14 @@ class ContactMessage(models.Model):
     def __str__(self):
         return f"{self.full_name} - {self.email}"
 
-# 2. Bảng lưu thông tin hội viên đã đăng ký gói tập (Giữ nguyên tên MemberPackage)
+
 class MemberPackage(models.Model):
-    user = models.OneToOneField(User, on_delete=models.CASCADE, null=True, blank=True)
+    user = models.OneToOneField(
+        User,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True
+    )
     full_name = models.CharField(max_length=150)
     email = models.EmailField()
     phone = models.CharField(max_length=20)
