@@ -2,7 +2,9 @@
 from django.contrib.auth.models import User
 from django.contrib.auth import authenticate
 from django.db.models import Count, Q
+from django.db import transaction, IntegrityError
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from django.utils import timezone
 
 from rest_framework.decorators import (
@@ -21,14 +23,16 @@ from .models import (
     GymPackage,
     Trainer,
     ClassRegistration,
-    GymClass
+    GymClass,
+    PackageChangeRequest
 )
 
 from .serializers import (
     ContactMessageSerializer,
     GymPackageSerializer,
     TrainerSerializer,
-    GymClassSerializer
+    GymClassSerializer,
+    PackageChangeRequestSerializer
 )
 
 
@@ -62,10 +66,16 @@ def _is_admin(user):
 
 
 def _member_to_dict(member):
-    today = date.today()
+    today = timezone.localdate()
 
     end_dt = _to_date(member.end_date)
     start_dt = _to_date(member.start_date)
+
+    is_active = (
+        start_dt is not None
+        and end_dt is not None
+        and start_dt <= today < end_dt
+    )
 
     return {
         "id": f"M00{member.id}",
@@ -76,7 +86,7 @@ def _member_to_dict(member):
         "packageName": member.package_name or "Gói Chuẩn",
         "startDate": start_dt.isoformat() if start_dt else today.isoformat(),
         "endDate": end_dt.isoformat() if end_dt else today.isoformat(),
-        "status": "Active" if end_dt and end_dt >= today else "Expired"
+        "status": "Active" if is_active else "Expired"
     }
 
 
@@ -87,9 +97,9 @@ def _member_to_dict(member):
 @api_view(['PUT', 'PATCH'])
 @permission_classes([IsAuthenticated])
 def update_member_profile(request):
+
     data = request.data
     password = data.get('password')
-
     user_obj = request.user
 
     if not password:
@@ -320,8 +330,9 @@ class TrainerViewSet(viewsets.ModelViewSet):
 
 @api_view(['GET'])
 def expiring_soon_statistics(request):
+
     try:
-        today = date.today()
+        today = timezone.localdate()
         seven_days_later = today + timedelta(days=7)
 
         count = MemberPackage.objects.filter(
@@ -341,6 +352,7 @@ def expiring_soon_statistics(request):
 
 @api_view(['GET'])
 def weekly_visits_statistics(request):
+
     try:
         today = timezone.localdate()
         start_of_week = today - timedelta(days=today.weekday())
@@ -382,6 +394,7 @@ def weekly_visits_statistics(request):
 
 @api_view(['POST'])
 def check_in_member(request):
+
     try:
         phone = request.data.get('phone')
         full_name = request.data.get('full_name', 'Hội viên')
@@ -409,6 +422,7 @@ def check_in_member(request):
 
 @api_view(['GET'])
 def today_visits_statistics(request):
+
     try:
         today = timezone.localdate()
 
@@ -428,6 +442,7 @@ def today_visits_statistics(request):
 
 @api_view(['GET'])
 def revenue_statistics(request):
+
     try:
         package_stats = MemberPackage.objects.values(
             'package_name'
@@ -528,6 +543,12 @@ def manage_members(request, member_id=None):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
+            if end_dt <= start_dt:
+                return Response(
+                    {"error": "Ngày kết thúc phải sau ngày bắt đầu!"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
             member = MemberPackage.objects.create(
                 full_name=data.get('fullName'),
                 email=data.get('email'),
@@ -593,6 +614,16 @@ def manage_members(request, member_id=None):
                     )
 
                 member.end_date = parsed_end
+
+            if (
+                member.start_date
+                and member.end_date
+                and _to_date(member.end_date) <= _to_date(member.start_date)
+            ):
+                return Response(
+                    {"error": "Ngày kết thúc phải sau ngày bắt đầu!"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
             member.save()
             member.refresh_from_db()
@@ -725,7 +756,6 @@ def login_user(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    # Tìm tài khoản theo username hoặc email
     user_obj = (
         User.objects.filter(username__iexact=login_input).first()
         or User.objects.filter(email__iexact=login_input).first()
@@ -737,7 +767,6 @@ def login_user(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    # Xác thực mật khẩu bằng username thực tế trong Database
     user = authenticate(
         request,
         username=user_obj.username,
@@ -750,17 +779,14 @@ def login_user(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    # Tạo hoặc lấy Token
     token, created = Token.objects.get_or_create(user=user)
 
     role = "Admin" if _is_admin(user) else "Member"
 
-    # Lấy hồ sơ hội viên thuộc tài khoản
     member = MemberPackage.objects.filter(
         user=user
     ).first()
 
-    # Liên kết hồ sơ cũ nếu email trùng khớp
     if not member and user.email:
         member = MemberPackage.objects.filter(
             email__iexact=user.email,
@@ -792,7 +818,7 @@ class ContactMessageViewSet(viewsets.ModelViewSet):
 
 
 # =====================================================
-# ĐĂNG KÝ GÓI TẬP
+# ĐĂNG KÝ GÓI TẬP THÔNG THƯỜNG
 # =====================================================
 
 @api_view(['POST'])
@@ -844,12 +870,13 @@ def register_package_api(request):
         if existing_package:
             existing_package.user = user
 
-    today = date.today()
+    today = timezone.localdate()
 
     if existing_package:
         existing_end = _to_date(existing_package.end_date)
 
-        if existing_end and existing_end >= today:
+        # Chỉ coi là còn hạn nếu hôm nay nhỏ hơn ngày hết hạn
+        if existing_end and existing_end > today:
             return Response(
                 {
                     "error": (
@@ -901,6 +928,472 @@ def register_package_api(request):
     except Exception as e:
         return Response(
             {"error": str(e)},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+
+# =====================================================
+# CHUYỂN ĐỔI GÓI TẬP - HỘI VIÊN GỬI YÊU CẦU / XEM LỊCH SỬ
+# =====================================================
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def package_change_requests_api(request):
+
+    user = request.user
+
+    # GET: Hội viên xem yêu cầu của mình, admin xem tất cả
+    if request.method == 'GET':
+
+        if _is_admin(user):
+            requests = PackageChangeRequest.objects.all().order_by('-created_at')
+        else:
+            requests = PackageChangeRequest.objects.filter(
+                user=user
+            ).order_by('-created_at')
+
+        serializer = PackageChangeRequestSerializer(
+            requests,
+            many=True
+        )
+
+        return Response(serializer.data)
+
+    # POST: Gửi yêu cầu chuyển đổi
+    data = request.data
+
+    reason = (data.get('reason') or '').strip()
+    new_package_id = data.get('new_package')
+
+    if not reason:
+        return Response(
+            {"error": "Vui lòng nhập lý do muốn chuyển đổi gói tập!"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    if len(reason) < 5:
+        return Response(
+            {"error": "Lý do chuyển đổi phải có ít nhất 5 ký tự!"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    if not new_package_id:
+        return Response(
+            {"error": "Vui lòng chọn gói tập muốn chuyển đổi!"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    try:
+        with transaction.atomic():
+
+            member = MemberPackage.objects.select_for_update().filter(
+                user=user
+            ).first()
+
+            if not member and user.email:
+                member = MemberPackage.objects.select_for_update().filter(
+                    email__iexact=user.email,
+                    user__isnull=True
+                ).first()
+
+                if member:
+                    member.user = user
+                    member.save(update_fields=['user'])
+
+            if not member:
+                return Response(
+                    {"error": "Không tìm thấy thông tin hội viên!"},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+
+            today = timezone.localdate()
+
+            start_date = _to_date(member.start_date)
+            end_date = _to_date(member.end_date)
+
+            if not start_date or not end_date:
+                return Response(
+                    {"error": "Thông tin thời hạn gói tập không hợp lệ!"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if not (start_date <= today < end_date):
+                return Response(
+                    {
+                        "error": (
+                            "Gói tập hiện tại không còn thời hạn "
+                            "sử dụng để chuyển đổi!"
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            old_package = GymPackage.objects.filter(
+                name__iexact=member.package_name
+            ).first()
+
+            if not old_package:
+                return Response(
+                    {
+                        "error": (
+                            "Không tìm thấy thông tin giá của gói hiện tại. "
+                            "Vui lòng liên hệ quản trị viên!"
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            try:
+                new_package = GymPackage.objects.get(pk=new_package_id)
+            except (
+                GymPackage.DoesNotExist,
+                ValueError,
+                TypeError
+            ):
+                return Response(
+                    {"error": "Gói tập muốn chuyển đổi không tồn tại!"},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+
+            if old_package.pk == new_package.pk:
+                return Response(
+                    {"error": "Bạn đang sử dụng gói này rồi!"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # Kiểm tra đã có yêu cầu chờ duyệt chưa
+            pending_exists = PackageChangeRequest.objects.filter(
+                user=user,
+                status='PENDING'
+            ).exists()
+
+            if pending_exists:
+                return Response(
+                    {
+                        "error": (
+                            "Bạn đang có một yêu cầu chuyển đổi gói "
+                            "chờ duyệt. Vui lòng chờ kết quả!"
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # Tính số ngày sử dụng
+            # Ngày kết thúc không được tính là ngày còn hạn
+            total_days = (end_date - start_date).days
+            remaining_days = (end_date - today).days
+
+            if total_days <= 0 or remaining_days <= 0:
+                return Response(
+                    {"error": "Thời hạn gói tập không hợp lệ!"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            used_days = total_days - remaining_days
+
+            old_price = Decimal(str(old_package.price))
+            new_price = Decimal(str(new_package.price))
+
+            # Công thức A:
+            # Giá trị còn lại = Giá gói cũ / Tổng ngày * Ngày còn lại
+            remaining_value = (
+                old_price * Decimal(remaining_days) / Decimal(total_days)
+            ).quantize(
+                Decimal('0.01'),
+                rounding=ROUND_HALF_UP
+            )
+
+            # Dương: cần thanh toán thêm
+            # Bằng 0: không cần thanh toán
+            # Âm: dự kiến hoàn tiền
+            amount_difference = (
+                new_price - remaining_value
+            ).quantize(
+                Decimal('0.01'),
+                rounding=ROUND_HALF_UP
+            )
+
+            bank_name = (data.get('bank_name') or '').strip()
+            bank_account_name = (
+                data.get('bank_account_name') or ''
+            ).strip()
+            bank_account_number = (
+                data.get('bank_account_number') or ''
+            ).strip()
+
+            # Nếu dự kiến hoàn tiền thì cần thông tin ngân hàng
+            if amount_difference < 0:
+                if (
+                    not bank_name
+                    or not bank_account_name
+                    or not bank_account_number
+                ):
+                    return Response(
+                        {
+                            "error": (
+                                "Vui lòng nhập đầy đủ ngân hàng, "
+                                "tên chủ tài khoản và số tài khoản "
+                                "để nhận tiền hoàn lại!"
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+            change_request = PackageChangeRequest.objects.create(
+                user=user,
+                member_package=member,
+                old_package=old_package,
+                new_package=new_package,
+                old_package_price=old_price,
+                new_package_price=new_price,
+                total_days=total_days,
+                used_days=used_days,
+                remaining_days=remaining_days,
+                remaining_value=remaining_value,
+                amount_difference=amount_difference,
+                reason=reason,
+                bank_name=bank_name,
+                bank_account_name=bank_account_name,
+                bank_account_number=bank_account_number,
+                status='PENDING'
+            )
+
+            serializer = PackageChangeRequestSerializer(change_request)
+
+            return Response(
+                {
+                    "message": (
+                        "Đã gửi yêu cầu chuyển đổi gói tập. "
+                        "Vui lòng chờ quản trị viên phê duyệt!"
+                    ),
+                    "data": serializer.data
+                },
+                status=status.HTTP_201_CREATED
+            )
+
+    except IntegrityError:
+        # Bảo vệ trường hợp hai yêu cầu được gửi gần như đồng thời.
+        # Cần có UniqueConstraint trong models.py để đảm bảo ở DB.
+        return Response(
+            {
+                "error": (
+                    "Bạn đang có một yêu cầu chuyển đổi gói "
+                    "chờ duyệt. Vui lòng chờ kết quả!"
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    except Exception as e:
+        return Response(
+            {"error": f"Lỗi gửi yêu cầu chuyển đổi: {str(e)}"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+
+# =====================================================
+# CHUYỂN ĐỔI GÓI TẬP - ADMIN DUYỆT / TỪ CHỐI
+# =====================================================
+
+@api_view(['PATCH'])
+@permission_classes([IsAuthenticated])
+def review_package_change_request(request, pk):
+
+    if not _is_admin(request.user):
+        return Response(
+            {"error": "Bạn không có quyền thực hiện thao tác này!"},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    new_status = request.data.get('status')
+    admin_note = (request.data.get('admin_note') or '').strip()
+
+    if new_status not in ['APPROVED', 'REJECTED']:
+        return Response(
+            {"error": "Trạng thái duyệt không hợp lệ!"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    try:
+        with transaction.atomic():
+
+            # Khóa yêu cầu trong lúc xử lý.
+            change_request = (
+                PackageChangeRequest.objects
+                .select_for_update()
+                .get(pk=pk)
+            )
+
+            if change_request.status != 'PENDING':
+                return Response(
+                    {"error": "Yêu cầu này đã được xử lý trước đó!"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # Khóa hồ sơ hội viên trong lúc xử lý.
+            member = (
+                MemberPackage.objects
+                .select_for_update()
+                .get(pk=change_request.member_package_id)
+            )
+
+            today = timezone.localdate()
+            reviewed_at = timezone.now()
+
+            # Đảm bảo yêu cầu vẫn thuộc đúng hội viên
+            if member.user_id != change_request.user_id:
+                return Response(
+                    {
+                        "error": (
+                            "Tài khoản hội viên không còn khớp "
+                            "với yêu cầu chuyển đổi!"
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if new_status == 'APPROVED':
+
+                # Kiểm tra gói hiện tại vẫn là gói cũ
+                current_package_name = (
+                    member.package_name or ''
+                ).strip().casefold()
+
+                requested_old_package_name = (
+                    change_request.old_package.name or ''
+                ).strip().casefold()
+
+                if current_package_name != requested_old_package_name:
+                    return Response(
+                        {
+                            "error": (
+                                "Gói hiện tại của hội viên đã thay đổi. "
+                                "Không thể duyệt yêu cầu này!"
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+                # Kiểm tra thời hạn gói cũ tại thời điểm duyệt
+                current_start = _to_date(member.start_date)
+                current_end = _to_date(member.end_date)
+
+                if (
+                    not current_start
+                    or not current_end
+                    or not (current_start <= today < current_end)
+                ):
+                    return Response(
+                        {
+                            "error": (
+                                "Gói hiện tại đã hết hạn hoặc chưa đến "
+                                "ngày sử dụng. Không thể duyệt yêu cầu!"
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+                # Kiểm tra thời hạn gói mới
+                duration_months = (
+                    change_request.new_package.duration_months
+                )
+
+                if not duration_months or duration_months < 1:
+                    return Response(
+                        {"error": "Thời hạn gói mới không hợp lệ!"},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+            # Chỉ cập nhật nếu yêu cầu vẫn đang PENDING.
+            # Điều kiện này ngăn xử lý lại yêu cầu đã được admin khác duyệt.
+            updated_count = (
+                PackageChangeRequest.objects
+                .filter(
+                    pk=pk,
+                    status='PENDING'
+                )
+                .update(
+                    status=new_status,
+                    admin_note=admin_note,
+                    reviewed_by=request.user,
+                    reviewed_at=reviewed_at
+                )
+            )
+
+            if updated_count != 1:
+                return Response(
+                    {
+                        "error": (
+                            "Yêu cầu đã được quản trị viên khác "
+                            "xử lý. Vui lòng tải lại dữ liệu!"
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # Chỉ thay đổi gói hội viên khi admin duyệt
+            if new_status == 'APPROVED':
+
+                member.package_name = change_request.new_package.name
+
+                # Gói mới bắt đầu từ ngày admin duyệt
+                member.start_date = today
+
+                # Quy ước 1 tháng = 30 ngày
+                member.end_date = today + timedelta(
+                    days=duration_months * 30
+                )
+
+                member.save(
+                    update_fields=[
+                        'package_name',
+                        'start_date',
+                        'end_date'
+                    ]
+                )
+
+            # Lấy lại dữ liệu mới nhất
+            change_request.refresh_from_db()
+            member.refresh_from_db()
+
+            serializer = PackageChangeRequestSerializer(
+                change_request
+            )
+
+            message = (
+                "Đã duyệt yêu cầu chuyển đổi gói thành công!"
+                if new_status == 'APPROVED'
+                else "Đã từ chối yêu cầu chuyển đổi gói!"
+            )
+
+            return Response(
+                {
+                    "message": message,
+                    "data": serializer.data,
+                    "member": (
+                        _member_to_dict(member)
+                        if new_status == 'APPROVED'
+                        else None
+                    )
+                },
+                status=status.HTTP_200_OK
+            )
+
+    except PackageChangeRequest.DoesNotExist:
+        return Response(
+            {"error": "Không tìm thấy yêu cầu chuyển đổi!"},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    except MemberPackage.DoesNotExist:
+        return Response(
+            {"error": "Không tìm thấy hồ sơ hội viên!"},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    except Exception as e:
+        return Response(
+            {"error": f"Lỗi xử lý yêu cầu: {str(e)}"},
             status=status.HTTP_400_BAD_REQUEST
         )
 
