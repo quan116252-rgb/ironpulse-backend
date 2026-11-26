@@ -1,0 +1,18 @@
+
+# Database and backups - never commit
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Secrets and environment
+.env
+.env.*
+
+# Encryption keys and encrypted backups
+*.key
+*.enc
