@@ -16,3 +16,16 @@ __pycache__/
 # Encryption keys and encrypted backups
 *.key
 *.enc
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Database backup files
+*.sql
+*.sqlite
+*.db
+
+# Logs
+*.log
